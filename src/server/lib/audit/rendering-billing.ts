@@ -108,7 +108,7 @@ export async function releaseRenderingLocks(locks: RenderingLock[]) {
 
 /**
  * Charges the credits the audit used against its locks, monthly first, and
- * releases the rest. Never throws: a settlement that fails leaves the hold to
+ * releases the rest. Unresolved usage refuses settlement; failed holds still
  * expire, which returns it to the customer.
  */
 export async function settleRenderingLocks(input: {
@@ -117,6 +117,8 @@ export async function settleRenderingLocks(input: {
   locks: RenderingLock[];
   usage: RenderUsage;
 }) {
+  if (input.usage.unresolved)
+    throw new Error("Rendering usage requires reconciliation");
   let remaining = renderUsageCredits(input.usage);
   const charged = { monthly: 0, topup: 0 };
   for (const lock of input.locks) {

@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  BrowserAcquisitionDeferredError,
+  BrowserAcquisitionBlockedError,
+} from "@/server/lib/audit/browser-acquisition";
 import type { CrawledPageResult } from "@/server/lib/audit/types";
 
 const mocks = vi.hoisted(() => ({
@@ -343,3 +347,61 @@ describe("throttled Shopify pages", () => {
     expect(await run).toMatchObject({ completed: false, rateLimited: true });
   });
 });
+
+it("durably defers browser admission without persisting an unread page or billing a provider attempt", async () => {
+  serve(() => 200);
+  mocks.renderPage.mockImplementationOnce(async () => {
+    throw new BrowserAcquisitionDeferredError(20_000);
+  });
+  mocks.renderPage.mockImplementation(async (_url, { usage }) => {
+    usage.cloudflareAttempts += 1;
+    return { html: HTML, status: 200 };
+  });
+  const run = crawl(1, true);
+  await vi.runAllTimersAsync();
+  expect(await run).toEqual({ pagesCrawled: 1, completed: true });
+  expect(mocks.sleepUntil).toHaveBeenCalledWith("crawl-cooldown-1", 20_000);
+  expect(saved).toHaveLength(1);
+  expect(saved[0].statusCode).toBe(200);
+  expect(renderUsage).toEqual({ cloudflareAttempts: 1, contextCredits: 0 });
+});
+
+it.each([false, true])(
+  "checkpoints blocked admission and drains incurred work (stalled=%s) without replaying acquisition",
+  async (stalled) => {
+    serve(() => 200);
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    mocks.renderPage.mockImplementation(async (_url, { usage }) => {
+      if (usage.cloudflareAttempts) throw new BrowserAcquisitionBlockedError();
+      usage.cloudflareAttempts++;
+      await pending;
+      return { html: HTML, status: 200 };
+    });
+    let checkpoint: unknown;
+    mocks.pgStep.mockImplementation(
+      async (_step, _name, _config, fn: () => Promise<unknown>) =>
+        (checkpoint ??= await fn()),
+    );
+    const run = crawl(5, true);
+    const failed = expect(run).rejects.toThrow("requires reconciliation");
+    await vi.advanceTimersByTimeAsync(1_010);
+    expect(renderUsage.cloudflareAttempts).toBe(0); // Still draining.
+    if (!stalled) finish();
+    await vi.advanceTimersByTimeAsync(stalled ? 120_000 : 0);
+    await failed;
+    expect(renderUsage).toEqual({
+      cloudflareAttempts: 1,
+      contextCredits: 0,
+      ...(stalled ? { unresolved: true } : {}),
+    });
+    const completedUsage = { ...renderUsage };
+    renderUsage = { cloudflareAttempts: 0, contextCredits: 0 };
+    await expect(crawl(5, true)).rejects.toThrow("requires reconciliation");
+    expect(renderUsage).toEqual(completedUsage);
+    expect(mocks.renderPage).toHaveBeenCalledTimes(2);
+    finish();
+  },
+);

@@ -19,6 +19,11 @@
  * every insert is OR IGNORE / OR REPLACE on a stable key.
  */
 import { DurableObject, env } from "cloudflare:workers";
+import type { BrowserAcquisitionResult } from "@/server/lib/audit/browser-acquisition";
+import {
+  acquireCoordinatedBrowser,
+  BROWSER_ADMISSION_KEY,
+} from "@/server/lib/audit/browser-acquisition-coordinator";
 import type { CrawlThrottleState } from "@/server/lib/audit/crawl-throttle";
 import {
   BROKEN_LINKS_SQL,
@@ -112,6 +117,19 @@ export class AuditScratchpad extends DurableObject {
     // blockConcurrencyWhile gates RPC delivery on its own; the returned
     // promise doesn't need observing (constructors can't await).
     void this.ctx.blockConcurrencyWhile(() => this.ensureCleanupAlarm());
+  }
+
+  /** All audit callers share a durable admission record, not an in-memory lock. */
+  async acquireBrowser(
+    hostname: string,
+    deadline: number,
+  ): Promise<BrowserAcquisitionResult> {
+    return acquireCoordinatedBrowser(
+      this.ctx.storage,
+      this.env.BROWSER,
+      hostname,
+      deadline,
+    );
   }
 
   async seedStart(url: string): Promise<void> {
@@ -282,6 +300,10 @@ export class AuditScratchpad extends DurableObject {
 
   /** Wipe all state (success path, or explicit audit deletion). */
   async destroy(): Promise<void> {
+    if (await this.ctx.storage.get(BROWSER_ADMISSION_KEY))
+      throw new Error(
+        "Shared browser admission state cannot be erased as audit state",
+      );
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
   }
@@ -298,10 +320,18 @@ export class AuditScratchpad extends DurableObject {
    * the object (and its billing) alive.
    */
   async alarm(): Promise<void> {
+    if (await this.ctx.storage.get(BROWSER_ADMISSION_KEY)) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
     await this.destroy();
   }
 
   private async ensureCleanupAlarm(): Promise<void> {
+    if (await this.ctx.storage.get(BROWSER_ADMISSION_KEY)) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
     const existing = await this.ctx.storage.getAlarm();
     if (existing === null) {
       await this.ctx.storage.setAlarm(Date.now() + CLEANUP_AFTER_MS);
@@ -348,4 +378,9 @@ export function getAuditScratchpad(auditId: string) {
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the binding is declared as this class in wrangler.jsonc
     env.AUDIT_SCRATCHPAD as unknown as DurableObjectNamespace<AuditScratchpad>;
   return namespace.get(namespace.idFromName(auditId));
+}
+
+/** All audits in this deployment share this existing namespace and actor. */
+export function getBrowserAcquisitionCoordinator() {
+  return getAuditScratchpad("openseo-browser-acquisition-v1");
 }

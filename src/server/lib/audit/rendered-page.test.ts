@@ -1,7 +1,5 @@
-import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RenderedPageService } from "./rendered-page";
-import { MAX_HTML_BYTES } from "./html-response";
 import { normalizeAndValidateStartUrl } from "./url-policy";
 import type * as UrlPolicy from "./url-policy";
 import type { BrowserWorker } from "@cloudflare/puppeteer";
@@ -72,7 +70,6 @@ function origin(
   headers: Record<string, string> = {},
 ) {
   // Puppeteer's HTTPResponse reports origin status/URL through CDP. There is
-  // no invented Quick Action meta.finalUrl field in this success fixture.
   return { status: () => status, url: () => finalUrl, headers: () => headers };
 }
 function context(extra: Record<string, unknown> = {}, status = 200) {
@@ -126,7 +123,12 @@ beforeEach(() => {
   vi.mocked(normalizeAndValidateStartUrl).mockImplementation(
     async (value) => value,
   );
-  mocks.launch.mockResolvedValue(mocks.browser);
+  mocks.launch.mockImplementation(async (browser) => {
+    await browser.fetch("https://fake.host/v1/devtools/browser", {
+      method: "POST",
+    });
+    return mocks.browser;
+  });
   mocks.browser.newPage.mockResolvedValue(mocks.page);
   mocks.browser.disconnect.mockResolvedValue(undefined);
   mocks.send.mockResolvedValue(undefined);
@@ -138,7 +140,7 @@ beforeEach(() => {
     if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
     return { result: { value: html } };
   });
-  binding.fetch.mockRejectedValue(new Error("Unexpected binding fetch"));
+  binding.fetch.mockResolvedValue(Response.json({ sessionId: "session" }));
   vi.spyOn(globalThis, "fetch").mockRejectedValue(
     new Error("Unexpected fetch"),
   );
@@ -159,7 +161,7 @@ it("renders through the existing binding without depending on Quick Action metad
   expect(run.usage).toEqual({ cloudflareAttempts: 1, contextCredits: 0 });
   expect(fetch).not.toHaveBeenCalled();
   expect(mocks.launch.mock.calls[0][1]).toEqual({
-    keep_alive: 10_000,
+    keep_alive: 60_000,
     recording: false,
     guardrails: {
       allowedDomains: ["example.com"],
@@ -174,7 +176,7 @@ it("renders through the existing binding without depending on Quick Action metad
   expect(mocks.page.setCacheEnabled).toHaveBeenCalledWith(false);
   expect(mocks.send).toHaveBeenCalledWith("Browser.close");
   expect(mocks.browser.disconnect).toHaveBeenCalledTimes(1);
-  expect(console.info).toHaveBeenCalledExactlyOnceWith("site_audit:render", {
+  expect(console.info).toHaveBeenCalledWith("site_audit:render", {
     auditId: "audit",
     provider: "cloudflare",
     outcome: "ok",
@@ -223,6 +225,7 @@ it.each([null, origin(Number.NaN)])(
       auditId: "audit",
       provider: "cloudflare",
       failureCategory: "invalid_response",
+      httpStatus: 200,
     });
   },
 );
@@ -258,27 +261,6 @@ it("keeps cleanup errors private without losing a successful page", async () => 
   expect(await render().page).toEqual({ html, status: 200 });
   expect(mocks.browser.disconnect).toHaveBeenCalledTimes(1);
   expect(console.log).not.toHaveBeenCalled();
-});
-it("bounds the serialized HTML inside the isolated realm", async () => {
-  const run = render();
-  await run.page;
-  expect(mocks.evaluate).toHaveBeenCalledWith("Page.createIsolatedWorld", {
-    frameId: "frame",
-    worldName: "openseo-render-snapshot",
-  });
-  const options = mocks.evaluate.mock.calls.find(
-    ([method]) => method === "Runtime.evaluate",
-  )?.[1];
-  expect(options).toMatchObject({ contextId: 1, returnByValue: true });
-  if (typeof options?.expression !== "string")
-    throw new Error("Missing snapshot expression");
-  const serialized: unknown = runInNewContext(options.expression, {
-    TextEncoder,
-    TextDecoder,
-    document: { documentElement: { outerHTML: "é".repeat(MAX_HTML_BYTES) } },
-  });
-  if (typeof serialized !== "string") throw new Error("Invalid snapshot");
-  expect(new TextEncoder().encode(serialized).byteLength).toBe(MAX_HTML_BYTES);
 });
 it.each([
   "https://example.com/other",

@@ -76,7 +76,11 @@ it.each(["fetch", "body", "render"] as const)(
     expect(vi.mocked(console.warn).mock.calls).toEqual([
       ["site_audit:crawl_failure", { auditId, failureCategory: "page_error" }],
     ]);
-    expect(vi.mocked(console.info).mock.calls).toEqual(
+    expect(
+      vi
+        .mocked(console.info)
+        .mock.calls.filter(([event]) => event !== "site_audit:render_stage"),
+    ).toEqual(
       stage === "render"
         ? [
             [

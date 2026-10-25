@@ -1,4 +1,4 @@
-import { env, type WorkflowStep } from "cloudflare:workers";
+import { type WorkflowStep } from "cloudflare:workers";
 import { NonRetryableError } from "cloudflare:workflows";
 import type { RobotsResult } from "@/server/lib/audit/discovery";
 import type { AuditConfig, CrawledPageResult } from "@/server/lib/audit/types";
@@ -24,10 +24,18 @@ import {
   createCrawlThrottle,
   type CrawlThrottleState,
 } from "@/server/lib/audit/crawl-throttle";
-import { crawlPage } from "@/server/workflows/site-audit-workflow-helpers";
+import {
+  crawlPage,
+  renderAuditPage,
+} from "@/server/workflows/site-audit-workflow-helpers";
 import type { RenderUsage } from "@/shared/audit-rendering";
 import type { CrawlerAccess } from "@/shared/crawler-access";
 import { pgStep } from "@/server/workflows/pgStep";
+import {
+  BrowserAcquisitionDeferredError,
+  BrowserAcquisitionBlockedError,
+} from "@/server/lib/audit/browser-acquisition";
+import { applyUsage, drain, type CrawlChunkResult } from "./drainBlockedCrawl";
 import { CRAWL_CHUNK_STEP } from "@/server/workflows/auditStepConfigs";
 
 /**
@@ -146,10 +154,7 @@ export async function runCrawlPhase(
     // with up-to-date scratchpad totals) — finalize must not see stale ones.
     attemptedTotal = result.attempted;
     pending = result.pending;
-    params.renderUsage.cloudflareAttempts +=
-      result.renderUsage?.cloudflareAttempts ?? 0;
-    params.renderUsage.contextCredits +=
-      result.renderUsage?.contextCredits ?? 0;
+    applyUsage(result, params.renderUsage);
     if (result.rateLimited) {
       return {
         pagesCrawled: attemptedTotal,
@@ -186,16 +191,7 @@ async function runCrawlChunk(
     startWindow: number;
     throttleState?: CrawlThrottleState;
   },
-): Promise<{
-  attemptedInChunk: number;
-  attempted: number;
-  pending: number;
-  endWindow: number;
-  rateLimited?: boolean;
-  throttleState?: CrawlThrottleState;
-  resumeAt?: number;
-  renderUsage?: RenderUsage;
-}> {
+): Promise<CrawlChunkResult> {
   const { auditId, workflowInstanceId, origin, maxPages, robots, chunkNo } =
     input;
   const scratchpad = getAuditScratchpad(auditId);
@@ -299,16 +295,12 @@ async function runCrawlChunk(
   // This attempt's rendering counts, returned in the step result. The audit's
   // credit lock is settled once, when the audit ends.
   const renderUsage: RenderUsage = { cloudflareAttempts: 0, contextCredits: 0 };
+  let browserResumeAt = 0;
+  let browserBlocked = false;
   const render = input.renderJavaScript
-    ? async (url: string) => {
-        const { RenderedPageService } =
-          await import("@/server/lib/audit/rendered-page");
-        return RenderedPageService.renderPage(url, {
-          browser: env.BROWSER,
-          contextApiKey: env.CONTEXT_API_KEY,
-          auditId,
-          usage: renderUsage,
-        });
+    ? (url: string) => {
+        if (browserBlocked) throw new BrowserAcquisitionBlockedError();
+        return renderAuditPage(url, auditId, renderUsage);
       }
     : undefined;
 
@@ -325,14 +317,24 @@ async function runCrawlChunk(
         renderThrottled: input.sitePlatform === "shopify",
       },
     )
-      .then((page) => {
-        if (!page) {
-          deferred.push(entry.url);
-          return;
+      .catch((error: unknown) => {
+        if (error instanceof BrowserAcquisitionDeferredError) {
+          browserResumeAt = Math.max(browserResumeAt, error.resumeAt);
+          return null;
         }
-        attemptedInChunk += 1;
-        batch.push(page);
-        if (batch.length >= persistThreshold) flush();
+        if (error instanceof BrowserAcquisitionBlockedError) {
+          browserBlocked = true;
+          return null;
+        }
+        throw error;
+      })
+      .then((page) => {
+        if (!page) deferred.push(entry.url);
+        else if (!browserBlocked) {
+          attemptedInChunk += 1;
+          batch.push(page);
+          if (batch.length >= persistThreshold) flush();
+        }
       })
       .finally(() => {
         inFlight.delete(promise);
@@ -349,11 +351,23 @@ async function runCrawlChunk(
       // queuedPersists changes when persistChain settles. Keep it out of the
       // loop condition because the type-aware linter cannot see that async
       // mutation and flags the otherwise valid backpressure check.
-      if (throttle.stopped || queuedPersists > MAX_QUEUED_PERSIST_BATCHES)
+      if (
+        browserBlocked ||
+        browserResumeAt ||
+        throttle.stopped ||
+        queuedPersists > MAX_QUEUED_PERSIST_BATCHES
+      )
         break;
       launch(claimed[nextIndex]);
       nextIndex += 1;
     }
+    if (browserBlocked)
+      return drain([...inFlight, persistChain], renderUsage, {
+        isRetry,
+        attempted: input.attemptedBefore,
+        pending: claimed.length,
+        endWindow: windowSize,
+      });
     if (inFlight.size > 0) {
       await Promise.race(inFlight);
       continue;
@@ -398,8 +412,8 @@ async function runCrawlChunk(
     rateLimited: throttle.stopped,
     throttleState,
     resumeAt:
-      throttleState.pausedUntil > Date.now()
-        ? throttleState.pausedUntil
+      Math.max(browserResumeAt, throttleState.pausedUntil) > Date.now()
+        ? Math.max(browserResumeAt, throttleState.pausedUntil)
         : undefined,
     renderUsage,
   };

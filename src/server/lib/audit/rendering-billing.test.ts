@@ -131,6 +131,18 @@ describe("rendering credit lock", () => {
 describe("rendering settlement", () => {
   const locks = [monthlyLock, topupLock];
 
+  it("refuses to finalize holds when drained usage remains unresolved", async () => {
+    await expect(
+      settleRenderingLocks({
+        customer,
+        auditId: "audit",
+        locks,
+        usage: { cloudflareAttempts: 1, contextCredits: 0, unresolved: true },
+      }),
+    ).rejects.toThrow("requires reconciliation");
+    expect(mocks.finalizeHold).not.toHaveBeenCalled();
+  });
+
   it("confirms the credits used from the monthly hold and releases the rest", async () => {
     // 10 Cloudflare attempts and 2 Context credits cost $0.01: 13 credits.
     await settleRenderingLocks({

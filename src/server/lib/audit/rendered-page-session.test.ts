@@ -106,7 +106,30 @@ it("disconnects the upgraded transport when SDK initialization never returns a b
     return new Promise(() => {});
   });
   const result = expect(render().page).rejects.toThrow("Unable to render");
-  await vi.advanceTimersByTimeAsync(20_000);
+  await vi.advanceTimersByTimeAsync(10_000);
   await result;
   expect(socket.close).toHaveBeenCalledTimes(1);
+});
+
+it("preserves a known provider HTTP error when coordinator persistence fails", async () => {
+  mocks.launch.mockImplementation(async (browser) => {
+    await browser.fetch("https://fake.host/v1/devtools/browser", {
+      method: "POST",
+    });
+    throw new Error("Unexpected success");
+  });
+  await expect(
+    RenderedPageService.renderPage("https://example.com/", {
+      browser: binding,
+      auditId: "audit",
+      usage: { cloudflareAttempts: 0, contextCredits: 0 },
+      acquireBrowser: async () => ({ kind: "failed", httpStatus: 429 }),
+    }),
+  ).rejects.toThrow("Unable to render");
+  expect(console.info).toHaveBeenCalledWith("site_audit:render_failure", {
+    auditId: "audit",
+    provider: "cloudflare",
+    failureCategory: "provider_http_error",
+    httpStatus: 429,
+  });
 });

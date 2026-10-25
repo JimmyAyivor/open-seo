@@ -15,6 +15,8 @@ export const CONTEXT_USD_PER_CREDIT = 0.0025;
 
 /** Provider units a rendered audit used, counted per crawl chunk. */
 export type RenderUsage = {
+  /** Started work did not drain; settlement must not finalize an incomplete total. */
+  unresolved?: true;
   cloudflareAttempts: number;
   contextCredits: number;
 };

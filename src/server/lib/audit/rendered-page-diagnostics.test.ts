@@ -55,7 +55,11 @@ it.each([
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(console.info).mock.calls).toEqual([
+    expect(
+      vi
+        .mocked(console.info)
+        .mock.calls.filter(([event]) => event !== "site_audit:render_stage"),
+    ).toEqual([
       [
         "site_audit:render_failure",
         { auditId: "audit", provider, failureCategory, httpStatus },

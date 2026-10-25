@@ -1,3 +1,4 @@
+import type { RenderUsage } from "@/shared/audit-rendering";
 import { MAX_HTML_BYTES, readTextUpTo } from "@/server/lib/audit/html-response";
 import { classifyFetch } from "@/server/lib/audit/classify-fetch";
 import type { CrawledPageResult } from "@/server/lib/audit/types";
@@ -8,6 +9,10 @@ import { normalizeUrl } from "@/server/lib/audit/url-utils";
 import type { CrawlThrottle } from "@/server/lib/audit/crawl-throttle";
 import type { CrawlerAccess } from "@/shared/crawler-access";
 import { auditRequestHeaders } from "@/server/lib/audit/web-bot-auth";
+import {
+  BrowserAcquisitionDeferredError,
+  BrowserAcquisitionBlockedError,
+} from "@/server/lib/audit/browser-acquisition";
 
 /** Parse `Link: <url>; rel="canonical"` response headers. */
 function parseLinkHeaderCanonical(
@@ -162,6 +167,11 @@ export async function crawlPage(
         // The renderer can be challenged where the direct fetch was not.
         fetchClass = classifyFetch(statusCode, false, body.slice(0, 4_000));
       } catch (error) {
+        if (
+          error instanceof BrowserAcquisitionDeferredError ||
+          error instanceof BrowserAcquisitionBlockedError
+        )
+          throw error;
         // A challenge that neither renderer passed stays blocked.
         if (!challenged && !throttled) throw error;
         // A throttled page neither renderer read stays rate limited, and
@@ -257,6 +267,11 @@ export async function crawlPage(
       inSitemap,
     });
   } catch (error) {
+    if (
+      error instanceof BrowserAcquisitionDeferredError ||
+      error instanceof BrowserAcquisitionBlockedError
+    )
+      throw error;
     // Losing a durable cooldown must fail the workflow, not become a page
     // error that lets the scheduler continue making requests.
     if (throttle.checkpointFailed) throw error;
@@ -330,4 +345,27 @@ function emptyPageResult(input: {
     crawlDepth: input.crawlDepth,
     inSitemap: input.inSitemap,
   };
+}
+
+/** Keep acquisition admission on the shared actor; the renderer owns later CDP IO. */
+export async function renderAuditPage(
+  url: string,
+  auditId: string,
+  usage: RenderUsage,
+) {
+  const { env } = await import("cloudflare:workers");
+  const { RenderedPageService } =
+    await import("@/server/lib/audit/rendered-page");
+  return RenderedPageService.renderPage(url, {
+    browser: env.BROWSER,
+    acquireBrowser: env.BROWSER
+      ? async (deadline) =>
+          (await import("@/server/features/audit/AuditScratchpad"))
+            .getBrowserAcquisitionCoordinator()
+            .acquireBrowser(new URL(url).hostname, deadline)
+      : undefined,
+    contextApiKey: env.CONTEXT_API_KEY,
+    auditId,
+    usage,
+  });
 }
