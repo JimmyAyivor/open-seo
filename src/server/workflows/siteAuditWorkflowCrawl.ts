@@ -319,6 +319,7 @@ async function runCrawlChunk(
       entry.inSitemap,
       throttle,
       {
+        auditId,
         access: input.access,
         render,
         renderThrottled: input.sitePlatform === "shopify",

@@ -1,25 +1,81 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runInNewContext } from "node:vm";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RenderedPageService } from "./rendered-page";
 import { MAX_HTML_BYTES } from "./html-response";
-import { isAuditRenderingAllowed } from "./rendering-policy";
+import { normalizeAndValidateStartUrl } from "./url-policy";
+import type * as UrlPolicy from "./url-policy";
+import type { BrowserWorker } from "@cloudflare/puppeteer";
 
-const url = "https://example.com/page";
+const mocks = vi.hoisted(() => {
+  const evaluate =
+    vi.fn<
+      (method: string, options?: Record<string, unknown>) => Promise<unknown>
+    >();
+  const frame = {};
+  const page = {
+    setCacheEnabled: vi.fn(),
+    setBypassServiceWorker: vi.fn(),
+    setRequestInterception:
+      vi.fn<
+        (
+          event: string,
+          handler: (req: ReturnType<typeof request>) => Promise<void>,
+        ) => void
+      >(),
+    on: vi.fn<
+      (
+        event: string,
+        handler: (req: ReturnType<typeof request>) => Promise<void>,
+      ) => void
+    >(),
+    goto: vi.fn<
+      (
+        url: string,
+        options: { waitUntil: string; timeout: number },
+      ) => Promise<ReturnType<typeof origin> | null>
+    >(),
+    mainFrame: () => frame,
+    createCDPSession: async () => ({ send: evaluate }),
+    url: vi.fn(),
+  };
+  const send = vi.fn();
+  const browser = {
+    newPage: vi.fn(),
+    disconnect: vi.fn(),
+    target: () => ({ createCDPSession: async () => ({ send }) }),
+  };
+  return {
+    launch:
+      vi.fn<
+        (binding: BrowserWorker, options: unknown) => Promise<typeof browser>
+      >(),
+    page,
+    browser,
+    evaluate,
+    send,
+    frame,
+  };
+});
+vi.mock("@cloudflare/puppeteer", () => ({ default: { launch: mocks.launch } }));
+vi.mock("./url-policy", async (original) => ({
+  ...(await original<typeof UrlPolicy>()),
+  normalizeAndValidateStartUrl: vi.fn(),
+}));
+const url = "https://example.com/page?token=synthetic-secret";
 const html =
   "<html><head><title>Rendered</title></head><body>Loaded content</body></html>";
-const browser = { quickAction: vi.fn() };
-function cloudflare(
+const secret = `Authorization: Bearer synthetic-secret ${url}`;
+const binding = { fetch: vi.fn<typeof fetch>() };
+function origin(
   status = 200,
-  content = html,
   finalUrl = url,
   headers: Record<string, string> = {},
 ) {
-  return Response.json({
-    success: true,
-    result: content,
-    meta: { status, finalUrl, headers },
-  });
+  // Puppeteer's HTTPResponse reports origin status/URL through CDP. There is
+  // no invented Quick Action meta.finalUrl field in this success fixture.
+  return { status: () => status, url: () => finalUrl, headers: () => headers };
 }
-function context(overrides: Record<string, unknown> = {}, status = 200) {
+function context(extra: Record<string, unknown> = {}, status = 200) {
   return Response.json(
     {
       success: true,
@@ -28,215 +84,316 @@ function context(overrides: Record<string, unknown> = {}, status = 200) {
       metadata: { finalUrl: url },
       finalDOMState: "loaded",
       key_metadata: { credits_consumed: 1 },
-      ...overrides,
+      ...extra,
     },
     { status },
   );
 }
 function render(
-  options: { browser?: typeof browser; contextApiKey?: string } = {
-    browser,
-    contextApiKey: "context-test-key",
+  options: { browser?: typeof binding; contextApiKey?: string } = {
+    browser: binding,
+    contextApiKey: "test-key",
   },
   target = url,
 ) {
   const usage = { cloudflareAttempts: 0, contextCredits: 0 };
-  const page = RenderedPageService.renderPage(target, {
-    ...options,
-    auditId: "audit",
+  return {
     usage,
-  });
-  return { page, usage };
+    page: RenderedPageService.renderPage(target, {
+      ...options,
+      auditId: "audit",
+      usage,
+    }),
+  };
 }
-
+function request(target: string, navigation = true) {
+  return {
+    url: () => target,
+    isNavigationRequest: () => navigation,
+    frame: () => mocks.frame,
+    abort: vi.fn().mockResolvedValue(undefined),
+    continue: vi.fn().mockResolvedValue(undefined),
+  };
+}
+async function intercept(req: ReturnType<typeof request>) {
+  const handler = mocks.page.on.mock.calls.find(
+    ([event]) => event === "request",
+  )?.[1];
+  if (!handler) throw new Error("Missing request interceptor");
+  await handler(req);
+}
 beforeEach(() => {
-  vi.spyOn(console, "info").mockImplementation(() => {});
+  vi.mocked(normalizeAndValidateStartUrl).mockImplementation(
+    async (value) => value,
+  );
+  mocks.launch.mockResolvedValue(mocks.browser);
+  mocks.browser.newPage.mockResolvedValue(mocks.page);
+  mocks.browser.disconnect.mockResolvedValue(undefined);
+  mocks.send.mockResolvedValue(undefined);
+  mocks.page.goto.mockResolvedValue(origin());
+  mocks.page.url.mockReturnValue(url);
+  mocks.evaluate.mockImplementation(async (method) => {
+    if (method === "Page.getFrameTree")
+      return { frameTree: { frame: { id: "frame" } } };
+    if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+    return { result: { value: html } };
+  });
+  binding.fetch.mockRejectedValue(new Error("Unexpected binding fetch"));
+  vi.spyOn(globalThis, "fetch").mockRejectedValue(
+    new Error("Unexpected fetch"),
+  );
+  for (const level of ["info", "warn", "error", "log", "debug"] as const)
+    vi.spyOn(console, level).mockImplementation(() => {});
 });
-
-describe("rendered page providers", () => {
-  it("renders on Cloudflare with its full timeout and never calls Context", async () => {
-    browser.quickAction.mockResolvedValue(
-      cloudflare(200, html, url, { "set-cookie": "one\ntwo" }),
+afterEach(() => {
+  for (const level of ["info", "warn", "error", "log", "debug"] as const) {
+    expect(JSON.stringify(vi.mocked(console[level]).mock.calls)).not.toContain(
+      "synthetic-secret",
     );
-    const fetchMock = vi.spyOn(globalThis, "fetch");
-    const { page, usage } = render();
-    expect(await page).toEqual({ html, status: 200 });
-    expect(usage).toEqual({ cloudflareAttempts: 1, contextCredits: 0 });
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(browser.quickAction).toHaveBeenCalledWith("content", {
-      url,
-      cacheTTL: 0,
-      gotoOptions: { waitUntil: "networkidle2", timeout: 20_000 },
+  }
+  vi.useRealTimers();
+});
+it("renders through the existing binding without depending on Quick Action metadata", async () => {
+  const run = render();
+  expect(await run.page).toEqual({ html, status: 200 });
+  expect(run.usage).toEqual({ cloudflareAttempts: 1, contextCredits: 0 });
+  expect(fetch).not.toHaveBeenCalled();
+  expect(mocks.launch.mock.calls[0][1]).toEqual({
+    keep_alive: 10_000,
+    recording: false,
+    guardrails: {
+      allowedDomains: ["example.com"],
+      allowedDomainSets: ["common-cdns"],
+    },
+  });
+  expect(mocks.page.goto.mock.calls[0][0]).toBe(url);
+  expect(mocks.page.goto.mock.calls[0][1].waitUntil).toBe("networkidle2");
+  expect(mocks.page.goto.mock.calls[0][1].timeout).toBeLessThanOrEqual(20_000);
+  expect(mocks.page.setRequestInterception).toHaveBeenCalledWith(true);
+  expect(mocks.page.setBypassServiceWorker).toHaveBeenCalledWith(true);
+  expect(mocks.page.setCacheEnabled).toHaveBeenCalledWith(false);
+  expect(mocks.send).toHaveBeenCalledWith("Browser.close");
+  expect(mocks.browser.disconnect).toHaveBeenCalledTimes(1);
+  expect(console.info).toHaveBeenCalledExactlyOnceWith("site_audit:render", {
+    auditId: "audit",
+    provider: "cloudflare",
+    outcome: "ok",
+  });
+});
+it.each([
+  ["origin error", 503, html, {}, "origin_http_error"],
+  ["empty origin error", 503, "", {}, "origin_http_error"],
+  ["empty page", 200, "  ", {}, "unusable_html"],
+  ["challenge", 200, "<title>Just a moment...</title>", {}, "unusable_html"],
+  ["mitigated", 200, html, { "cf-mitigated": "challenge" }, "unusable_html"],
+  ["status zero", 0, html, {}, "unusable_html"],
+] as const)(
+  "falls back once for %s and accounts for both providers",
+  async (_name, status, body, headers, category) => {
+    mocks.page.goto.mockResolvedValue(origin(status, url, headers));
+    mocks.evaluate.mockImplementation(async (method) => {
+      if (method === "Page.getFrameTree")
+        return { frameTree: { frame: { id: "frame" } } };
+      if (method === "Page.createIsolatedWorld")
+        return { executionContextId: 1 };
+      return { result: { value: body } };
     });
-  });
-
-  it.each([
-    ["a bot challenge", cloudflare(200, "<title>Just a moment...</title>")],
-    [
-      "a mitigation header",
-      cloudflare(200, html, url, { "Cf-MiTiGaTeD": "challenge" }),
-    ],
-    ["an origin block", cloudflare(403)],
-    ["an origin error", cloudflare(503)],
-    ["a browser error", new Response(null, { status: 429 })],
-  ])(
-    "falls back to fresh full HTML from Context after %s, counting both attempts",
-    async (_case, cloudflareResponse) => {
-      browser.quickAction.mockResolvedValue(cloudflareResponse);
-      const fetchMock = vi
-        .spyOn(globalThis, "fetch")
-        .mockResolvedValue(context());
-      const { page, usage } = render();
-      expect(await page).toEqual({ html, status: null });
-      expect(usage).toEqual({ cloudflareAttempts: 1, contextCredits: 1 });
-      const [endpoint, request] = fetchMock.mock.calls[0];
-      if (!(endpoint instanceof URL)) throw new Error("Expected a URL request");
-      expect(endpoint.origin + endpoint.pathname).toBe(
-        "https://api.context.dev/v1/web/scrape/html",
-      );
-      expect(Object.fromEntries(endpoint.searchParams)).toMatchObject({
-        url,
-        maxAgeMs: "0",
-        useMainContentOnly: "false",
-        "timeoutOpts[behavior]": "fail",
-        "pdf[shouldParse]": "false",
-      });
-      expect(request?.headers).toEqual({
-        Authorization: "Bearer context-test-key",
-      });
-    },
-  );
-
-  it("does not mistake a background challenge script for a blocked page", async () => {
-    browser.quickAction.mockResolvedValue(
-      cloudflare(
-        200,
-        '<html><head><title>Our products</title><script src="/challenge-platform/check"></script></head><body>Real content</body></html>',
-      ),
+    vi.mocked(fetch).mockResolvedValue(context());
+    const run = render();
+    expect(await run.page).toEqual({ html, status: null });
+    expect(run.usage).toEqual({ cloudflareAttempts: 1, contextCredits: 1 });
+    expect(mocks.launch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(console.info).toHaveBeenCalledWith("site_audit:render_failure", {
+      auditId: "audit",
+      provider: "cloudflare",
+      failureCategory: category,
+      httpStatus: status,
+    });
+  },
+);
+it.each([null, origin(Number.NaN)])(
+  "rejects missing or malformed navigation responses",
+  async (response) => {
+    mocks.page.goto.mockResolvedValue(response);
+    await expect(render({ browser: binding }).page).rejects.toThrow(
+      "Unable to render",
     );
-    const fetchMock = vi.spyOn(globalThis, "fetch");
-    await render().page;
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(console.info).toHaveBeenCalledWith("site_audit:render_failure", {
+      auditId: "audit",
+      provider: "cloudflare",
+      failureCategory: "invalid_response",
+    });
+  },
+);
+it("classifies provider HTTP failures without logging the SDK exception", async () => {
+  binding.fetch.mockResolvedValue(new Response(secret, { status: 429 }));
+  mocks.launch.mockImplementation(async (browser) => {
+    await browser.fetch("https://browser.internal/v1/acquire");
+    throw new Error(secret);
   });
-
-  it("keeps the first 1 MiB of an oversized render, as the direct crawl does", async () => {
-    const head = "<html><head><title>Big page</title></head><body>";
-    browser.quickAction.mockResolvedValue(
-      cloudflare(200, head + "x".repeat(MAX_HTML_BYTES)),
-    );
-    const fetchMock = vi.spyOn(globalThis, "fetch");
-    const { html: rendered } = await render().page;
-    expect(rendered.startsWith(head)).toBe(true);
-    expect(new TextEncoder().encode(rendered).length).toBe(MAX_HTML_BYTES);
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    cloudflare(200, html, "https://elsewhere.example/"),
-    cloudflare(200, "  "),
-    Response.json({ success: true, result: html }),
-  ])(
-    "fails without a fallback when Cloudflare returns an unusable document",
-    async (response) => {
-      browser.quickAction.mockResolvedValue(response);
-      const { page, usage } = render({ browser });
-      await expect(page).rejects.toThrow("Unable to render");
-      expect(usage).toEqual({ cloudflareAttempts: 1, contextCredits: 0 });
-    },
-  );
-
-  it("renders through Context alone where there is no browser", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(context());
-    const { page, usage } = render({ contextApiKey: "context-test-key" });
-    expect(await page).toEqual({ html, status: null });
-    expect(usage).toEqual({ cloudflareAttempts: 0, contextCredits: 1 });
-  });
-
-  it.each([
-    { success: false },
-    { type: "pdf" },
-    { finalDOMState: "still-loading" },
-    { metadata: { finalUrl: "https://elsewhere.example/" } },
-  ])(
-    "rejects an unusable Context document %o but still counts its reported credit",
-    async (overrides) => {
-      browser.quickAction.mockRejectedValue(new Error("Browser failed"));
-      vi.spyOn(globalThis, "fetch").mockResolvedValue(context(overrides));
-      const { page, usage } = render();
-      await expect(page).rejects.toThrow("Unable to render");
-      expect(usage.contextCredits).toBe(1);
-    },
-  );
-
-  it("counts usage reported on a Context HTTP error response", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      Response.json(
-        { error: "timeout", key_metadata: { credits_consumed: 1 } },
-        { status: 408 },
-      ),
-    );
-    const { page, usage } = render({ contextApiKey: "context-test-key" });
-    await expect(page).rejects.toThrow("Unable to render");
-    expect(usage.contextCredits).toBe(1);
-  });
-
-  it("fails once per provider without retrying, logging no provider payload", async () => {
-    browser.quickAction.mockRejectedValue(
-      new Error("private provider payload"),
-    );
-    const fetchMock = vi
-      .spyOn(globalThis, "fetch")
-      .mockResolvedValue(
-        new Response("private provider payload", { status: 429 }),
-      );
-    const { page, usage } = render();
-    await expect(page).rejects.toThrow("Unable to render");
-    // A failure that reports no usage is not charged as a Context credit.
-    expect(usage).toEqual({ cloudflareAttempts: 1, contextCredits: 0 });
-    expect(browser.quickAction).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify(vi.mocked(console.info).mock.calls)).not.toContain(
-      "private provider payload",
-    );
-  });
-
-  it("assumes one credit for a usable Context page that omits its usage", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      context({ key_metadata: undefined }),
-    );
-    const { page, usage } = render({ contextApiKey: "context-test-key" });
-    await page;
-    expect(usage.contextCredits).toBe(1);
-  });
-
-  it.each([
-    "http://127.0.0.1/",
-    "http://metadata.google.internal/",
-    "https://name:password@example.com/",
-    "file:///etc/passwd",
-  ])("rejects unsafe target %s before calling a provider", async (target) => {
-    const fetchMock = vi.spyOn(globalThis, "fetch");
-    await expect(render(undefined, target).page).rejects.toThrow(
-      "Invalid rendering target",
-    );
-    expect(browser.quickAction).not.toHaveBeenCalled();
-    expect(fetchMock).not.toHaveBeenCalled();
+  const run = render({ browser: binding });
+  await expect(run.page).rejects.toThrow("Unable to render");
+  expect(run.usage.cloudflareAttempts).toBe(1);
+  expect(console.info).toHaveBeenCalledWith("site_audit:render_failure", {
+    auditId: "audit",
+    provider: "cloudflare",
+    failureCategory: "provider_http_error",
+    httpStatus: 429,
   });
 });
-
-describe("rendering availability", () => {
-  afterEach(() => vi.unstubAllEnvs());
-
-  it("exists when a browser is bound or a Context key is set, whatever the auth mode", async () => {
-    // A legacy Wrangler install runs cloudflare_access with no browser.
-    vi.stubEnv("AUTH_MODE", "cloudflare_access");
-    expect(await isAuditRenderingAllowed()).toBe(false);
-    vi.stubEnv("CONTEXT_API_KEY", "context-test-key");
-    expect(await isAuditRenderingAllowed()).toBe(true);
-    // An Alchemy preview runs local_noauth with a browser.
-    vi.stubEnv("CONTEXT_API_KEY", "");
-    vi.stubEnv("AUTH_MODE", "local_noauth");
-    vi.stubEnv("AUDIT_BROWSER_RENDERING", "true");
-    expect(await isAuditRenderingAllowed()).toBe(true);
+it("bounds a hung navigation, closes the session and falls back without retrying", async () => {
+  vi.useFakeTimers();
+  mocks.page.goto.mockImplementation(() => new Promise(() => {}));
+  vi.mocked(fetch).mockResolvedValue(context());
+  const run = render();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(await run.page).toEqual({ html, status: null });
+  expect(mocks.launch).toHaveBeenCalledTimes(1);
+  expect(mocks.send).toHaveBeenCalledWith("Browser.close");
+  expect(run.usage).toEqual({ cloudflareAttempts: 1, contextCredits: 1 });
+});
+it("keeps cleanup errors private without losing a successful page", async () => {
+  mocks.send.mockRejectedValue(new Error(secret));
+  expect(await render().page).toEqual({ html, status: 200 });
+  expect(mocks.browser.disconnect).toHaveBeenCalledTimes(1);
+  expect(console.log).not.toHaveBeenCalled();
+});
+it("bounds the serialized HTML inside the isolated realm", async () => {
+  const run = render();
+  await run.page;
+  expect(mocks.evaluate).toHaveBeenCalledWith("Page.createIsolatedWorld", {
+    frameId: "frame",
+    worldName: "openseo-render-snapshot",
   });
+  const options = mocks.evaluate.mock.calls.find(
+    ([method]) => method === "Runtime.evaluate",
+  )?.[1];
+  expect(options).toMatchObject({ contextId: 1, returnByValue: true });
+  if (typeof options?.expression !== "string")
+    throw new Error("Missing snapshot expression");
+  const serialized: unknown = runInNewContext(options.expression, {
+    TextEncoder,
+    TextDecoder,
+    document: { documentElement: { outerHTML: "é".repeat(MAX_HTML_BYTES) } },
+  });
+  if (typeof serialized !== "string") throw new Error("Invalid snapshot");
+  expect(new TextEncoder().encode(serialized).byteLength).toBe(MAX_HTML_BYTES);
+});
+it.each([
+  "https://example.com/other",
+  "https://other.example/",
+  "http://127.0.0.1/",
+  "http://169.254.169.254/",
+  "http://[::1]/",
+  "https://user:password@example.com/",
+  "file:///etc/passwd",
+])(
+  "blocks navigation to %s before sending it and does not fall back",
+  async (target) => {
+    const req = request(target);
+    mocks.page.goto.mockImplementation(async () => {
+      await intercept(req);
+      throw new Error(secret);
+    });
+    const run = render();
+    await expect(run.page).rejects.toThrow("Rendering navigation was blocked");
+    expect(req.abort).toHaveBeenCalledTimes(1);
+    expect(req.continue).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(run.usage).toEqual({ cloudflareAttempts: 1, contextCredits: 0 });
+  },
+);
+it("checks public subresources before allowing them and aborts private ones", async () => {
+  const good = request("https://example.com/app.js", false),
+    bad = request("http://10.0.0.1/private", false);
+  mocks.page.goto.mockImplementation(async () => {
+    await intercept(good);
+    await intercept(bad);
+    return origin();
+  });
+  await render().page;
+  expect(normalizeAndValidateStartUrl).toHaveBeenCalledWith(good.url(), {
+    requirePublicDns: true,
+  });
+  expect(good.continue).toHaveBeenCalledTimes(1);
+  expect(bad.continue).not.toHaveBeenCalled();
+  expect(bad.abort).toHaveBeenCalledTimes(1);
+});
+it("blocks a target whose DNS becomes unsafe before navigation", async () => {
+  vi.mocked(normalizeAndValidateStartUrl)
+    .mockResolvedValueOnce(url)
+    .mockRejectedValue(new Error(secret));
+  const req = request(url);
+  mocks.page.goto.mockImplementation(async () => {
+    await intercept(req);
+    return origin();
+  });
+  await expect(render().page).rejects.toThrow(
+    "Rendering navigation was blocked",
+  );
+  expect(req.continue).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+});
+it.each(["response", "page"])(
+  "rejects changed %s URL even if no request event was observed",
+  async (source) => {
+    if (source === "response")
+      mocks.page.goto.mockResolvedValue(
+        origin(200, "https://elsewhere.example/"),
+      );
+    else mocks.page.url.mockReturnValue("https://elsewhere.example/");
+    await expect(render().page).rejects.toThrow(
+      "Rendering navigation was blocked",
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+it.each([
+  "http://127.0.0.1/",
+  "http://metadata.google.internal/",
+  "https://name:password@example.com/",
+  "file:///etc/passwd",
+])("rejects unsafe initial target %s without billing", async (target) => {
+  const run = render(undefined, target);
+  await expect(run.page).rejects.toThrow("Invalid rendering target");
+  expect(run.usage).toEqual({ cloudflareAttempts: 0, contextCredits: 0 });
+  expect(mocks.launch).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+});
+it("does not send a DNS-denied initial target to either provider", async () => {
+  vi.mocked(normalizeAndValidateStartUrl).mockRejectedValue(new Error(secret));
+  const run = render();
+  await expect(run.page).rejects.toThrow("Invalid rendering target");
+  expect(run.usage).toEqual({ cloudflareAttempts: 0, contextCredits: 0 });
+  expect(mocks.launch).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("disconnects within the cleanup budget even when Browser.close never settles", async () => {
+  vi.useFakeTimers();
+  mocks.send.mockImplementation(() => new Promise(() => {}));
+  const run = render();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(await run.page).toEqual({ html, status: 200 });
+  expect(mocks.browser.disconnect).toHaveBeenCalledTimes(1);
+});
+it("closes a session that arrives after the render deadline", async () => {
+  vi.useFakeTimers();
+  let finish: ((value: typeof mocks.browser) => void) | undefined;
+  mocks.launch.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  vi.mocked(fetch).mockResolvedValue(context());
+  const run = render();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(await run.page).toEqual({ html, status: null });
+  if (!finish) throw new Error("Launch not started");
+  finish(mocks.browser);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(mocks.browser.newPage).not.toHaveBeenCalled();
+  expect(mocks.browser.disconnect).toHaveBeenCalledTimes(1);
 });

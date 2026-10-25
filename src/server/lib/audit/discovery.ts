@@ -55,8 +55,10 @@ async function fetchRobotsTxtText(
     );
     if (!fetched?.response.ok) return null;
     return (await fetched.response.text()).slice(0, MAX_ROBOTS_TXT_BYTES);
-  } catch (error) {
-    console.warn("Failed to fetch robots.txt:", error);
+  } catch {
+    console.warn("site_audit:robots_failure", {
+      failureCategory: "fetch_error",
+    });
     return null;
   }
 }

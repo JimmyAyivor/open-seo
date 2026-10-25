@@ -144,6 +144,7 @@ type DnsJsonResponse = {
 async function resolveAddressRecords(
   hostname: string,
   type: "A" | "AAAA",
+  requirePublicDns = false,
 ): Promise<string[]> {
   const response = await fetch(
     `${DOH_ENDPOINT}?name=${encodeURIComponent(hostname)}&type=${type}`,
@@ -153,10 +154,17 @@ async function resolveAddressRecords(
     },
   );
 
-  if (!response.ok) return [];
+  if (!response.ok) {
+    if (requirePublicDns) throw new AppError("CRAWL_TARGET_BLOCKED");
+    return [];
+  }
 
   const body: DnsJsonResponse = await response.json();
-  if (body.Status !== 0 || !Array.isArray(body.Answer)) return [];
+  if (body.Status !== 0) {
+    if (requirePublicDns) throw new AppError("CRAWL_TARGET_BLOCKED");
+    return [];
+  }
+  if (!Array.isArray(body.Answer)) return [];
 
   const expectedType = type === "A" ? 1 : 28;
   return body.Answer.filter(
@@ -167,24 +175,25 @@ async function resolveAddressRecords(
 
 async function hostnameResolvesToBlockedAddress(
   hostname: string,
+  requirePublicDns = false,
 ): Promise<boolean> {
   const host = normalizeHost(hostname);
   if (!host || isIpLiteral(host)) return false;
 
   try {
     const [v4, v6] = await Promise.all([
-      resolveAddressRecords(host, "A"),
-      resolveAddressRecords(host, "AAAA"),
+      resolveAddressRecords(host, "A", requirePublicDns),
+      resolveAddressRecords(host, "AAAA", requirePublicDns),
     ]);
 
     const addresses = [...v4, ...v6];
-    if (addresses.length === 0) return false;
+    if (addresses.length === 0) return requirePublicDns;
 
     return addresses.some(
       (address) => isPrivateIpv4(address) || isPrivateIpv6(address),
     );
   } catch {
-    return false;
+    return requirePublicDns;
   }
 }
 
@@ -224,6 +233,7 @@ export function isCrawlableUrl(url: string): boolean {
 
 export async function normalizeAndValidateStartUrl(
   input: string,
+  options: { requirePublicDns?: boolean } = {},
 ): Promise<string> {
   let raw = input.trim();
   if (!raw) throw new AppError("VALIDATION_ERROR");
@@ -247,7 +257,12 @@ export async function normalizeAndValidateStartUrl(
     throw new AppError("CRAWL_TARGET_BLOCKED");
   }
 
-  if (await hostnameResolvesToBlockedAddress(parsed.hostname)) {
+  if (
+    await hostnameResolvesToBlockedAddress(
+      parsed.hostname,
+      options.requirePublicDns,
+    )
+  ) {
     throw new AppError("CRAWL_TARGET_BLOCKED");
   }
 

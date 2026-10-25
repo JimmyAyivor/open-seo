@@ -7,7 +7,7 @@ declare namespace Cloudflare {
     // Browser Run binding for site-audit JavaScript rendering, audit worker
     // only. Inline import preserves the ambient Env augmentation.
     // oxlint-disable-next-line typescript-eslint/consistent-type-imports
-    BROWSER?: import("@cloudflare/workers-types").BrowserRun;
+    BROWSER?: import("@cloudflare/puppeteer").BrowserWorker;
     // Context.dev key: the rendering fallback when Browser Run fails or is
     // blocked, and the only renderer on Docker.
     CONTEXT_API_KEY?: string;

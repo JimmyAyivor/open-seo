@@ -84,6 +84,8 @@ export async function crawlPage(
   inSitemap: boolean,
   throttle: CrawlThrottle,
   options: {
+    /** Internal UUID of the audit, used instead of URLs in failure logs. */
+    auditId?: string;
     /** Crawler-access headers for the audited host, when the org has one. */
     access?: CrawlerAccess | null;
     render?: (url: string) => Promise<RenderedPage>;
@@ -259,7 +261,10 @@ export async function crawlPage(
     // error that lets the scheduler continue making requests.
     if (throttle.checkpointFailed) throw error;
     const responseTimeMs = Date.now() - startTime;
-    console.warn(`Failed to crawl ${url}:`, error);
+    console.warn("site_audit:crawl_failure", {
+      auditId: options.auditId,
+      failureCategory: "page_error",
+    });
     return emptyPageResult({
       url,
       statusCode: 0,

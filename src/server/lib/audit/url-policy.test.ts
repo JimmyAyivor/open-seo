@@ -102,3 +102,41 @@ describe("resolveStartUrlRedirects", () => {
     } satisfies Partial<AppError>);
   });
 });
+
+it.each([
+  [
+    "a private answer",
+    () => Response.json({ Status: 0, Answer: [{ type: 1, data: "10.0.0.1" }] }),
+  ],
+  ["no addresses", () => Response.json({ Status: 0, Answer: [] })],
+  ["a DNS failure", () => Response.json({ Status: 2 })],
+  ["a resolver HTTP error", () => new Response(null, { status: 503 })],
+  ["malformed resolver JSON", () => new Response("invalid")],
+])("fails closed for rendered targets with %s", async (_case, response) => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async () => response());
+  await expect(
+    normalizeAndValidateStartUrl("https://example.com/", {
+      requirePublicDns: true,
+    }),
+  ).rejects.toMatchObject({ code: "CRAWL_TARGET_BLOCKED" });
+});
+it("accepts a public DNS answer when the other address family is absent", async () => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (url) =>
+    Response.json({
+      Status: 0,
+      Answer: (url instanceof URL
+        ? url.href
+        : typeof url === "string"
+          ? url
+          : url.url
+      ).includes("type=AAAA")
+        ? []
+        : [{ type: 1, data: "93.184.216.34" }],
+    }),
+  );
+  await expect(
+    normalizeAndValidateStartUrl("https://example.com/", {
+      requirePublicDns: true,
+    }),
+  ).resolves.toBe("https://example.com/");
+});

@@ -94,14 +94,13 @@ export async function lockRenderingCredits(input: {
 /** Returns every held credit, for an audit that never started. */
 export async function releaseRenderingLocks(locks: RenderingLock[]) {
   for (const lock of locks) {
-    const { landed, error } = await finalizeHold(lock, 0, {
+    const { landed } = await finalizeHold(lock, 0, {
       source: "site_audit_rendering",
     });
     // The lock still expires on its own.
     if (!landed) {
       console.error("site_audit:render_lock_release_failed", {
         lockId: lock.lockId,
-        error,
       });
     }
   }
@@ -124,7 +123,7 @@ export async function settleRenderingLocks(input: {
     // A retried chunk can render a page twice; the hold is the most we charge.
     const charge = Math.min(remaining, lock.estimatedCredits);
     remaining -= charge;
-    const { landed, error } = await finalizeHold(lock, charge, {
+    const { landed } = await finalizeHold(lock, charge, {
       source: "site_audit_rendering",
       auditId: input.auditId,
       ...input.usage,
@@ -134,7 +133,6 @@ export async function settleRenderingLocks(input: {
         auditId: input.auditId,
         lockId: lock.lockId,
         charge,
-        error,
       });
       continue;
     }
