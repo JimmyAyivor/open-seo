@@ -15,27 +15,26 @@ This branch intentionally starts from the upstream release, not the older fork m
 
 ## Compatibility finding
 
-The custom implementation cannot be copied or cherry-picked unchanged.
+The custom implementation cannot be copied or cherry-picked unchanged, but a second browser binding is not required.
 
-The custom branch's renderer uses the `@cloudflare/puppeteer` `BrowserWorker` contract and calls `binding.fetch` to acquire a browser session. It then uses Puppeteer/CDP for request interception, navigation, isolated-world DOM extraction, and cleanup. Its `browser-acquisition-coordinator.ts` reserves browser acquisition through Durable Object storage and dispatches the provider request only after reservation.
+Upstream v0.1.38 already provisions one Cloudflare Browser Run binding as `BROWSER` in the audit worker. Current Cloudflare documentation confirms that the same Browser Run binding supports both `quickAction` and `@cloudflare/puppeteer` (`puppeteer.launch(env.BROWSER)`). Therefore the correct design is to reuse `env.BROWSER` for both APIs, not add a second browser resource or a second provider credential. This keeps the existing Browser Run quick-action path available and avoids unnecessary binding/deployment drift. See Cloudflare's [Puppeteer guide](https://developers.cloudflare.com/browser-run/puppeteer/) and [Alchemy Browser binding guide](https://alchemy.run/cloudflare/compute/browser-rendering/).
 
-Upstream v0.1.38 uses a different contract in `src/server/lib/audit/rendered-page.ts`: `BrowserRun.quickAction("content", ...)`, typed as `Pick<BrowserRun, "quickAction">`. The audit workflow is now under `src/server/workflows/siteAuditWorkflowCrawl.ts` and passes `env.BROWSER` plus the Context provider transport into `RenderedPageService`. The old workflow/helper boundaries from the custom branch no longer match.
+The custom branch's renderer uses the `@cloudflare/puppeteer` `BrowserWorker` contract and Puppeteer/CDP for request interception, navigation, isolated-world DOM extraction, and cleanup. Its `browser-acquisition-coordinator.ts` reserves browser acquisition through Durable Object storage and dispatches the provider request only after reservation. Upstream v0.1.38 instead types the existing binding around `BrowserRun.quickAction("content", ...)`; the audit workflow now lives in `src/server/workflows/siteAuditWorkflowCrawl.ts` and passes `env.BROWSER` plus the Context provider transport into `RenderedPageService`. The old workflow/helper boundaries from the custom branch no longer match.
 
-Consequently, importing the custom Puppeteer modules into this release would introduce a second browser-binding contract and would not make the current `BROWSER.quickAction` call use the coordinator. It could also silently leave the new worker configuration and generated environment types inconsistent.
+The port should therefore adapt the custom renderer to the current `BrowserRun` binding type and the current audit scratchpad/workflow lifecycle. It must not add another binding, change the default renderer, or bypass the new usage/credit accounting.
 
 ## Port plan
 
 1. Keep the upstream `BrowserRun.quickAction` path as the default and preserve its Context fallback, usage accounting, URL validation, and response-size bounds.
-2. Decide explicitly whether Custodian wants a second Puppeteer-capable binding for the audit worker. If yes, add it to the audit worker configuration, deployment definitions, generated Worker types, local development setup, and self-hosting documentation as one coordinated change.
-3. Adapt the custom renderer behind a separate provider interface. Do not replace the existing Browser Run provider until the Puppeteer provider is configured and its behavior is tested.
-4. Port the Durable Object acquisition reservation only if the new provider dispatches through the same reservation owner. Keep the durable pending marker on ambiguous acquisition outcomes; never retry a paid/possibly-created browser session automatically.
-5. Preserve the custom renderer's security controls: public-DNS validation, same-target top-level navigation, request interception, bounded DOM extraction, bounded provider response parsing, no raw provider/page payloads in logs, and bounded cleanup.
-6. Add tests for admission contention, deferred/blocked/failed acquisition, timeout at each stage, redirect/navigation rejection, oversized DOM/provider responses, cleanup, usage accounting, and fallback behavior.
-7. Run focused renderer tests, type-check, lint, full build, and the relevant audit workflow tests before considering a PR.
+2. Reuse the existing `env.BROWSER` binding and adapt the custom renderer behind an explicit optional rendering strategy. Keep `quickAction` as the default until the Puppeteer path passes tests.
+3. Port the Durable Object acquisition reservation only if the current audit scratchpad can own the reservation and provider dispatch in one durable boundary. Keep the durable pending marker on ambiguous acquisition outcomes; never retry a paid/possibly-created browser session automatically.
+4. Preserve the custom renderer's security controls: public-DNS validation, same-target top-level navigation, request interception, bounded DOM extraction, bounded provider response parsing, no raw provider/page payloads in logs, and bounded cleanup.
+5. Add tests for admission contention, deferred/blocked/failed acquisition, timeout at each stage, redirect/navigation rejection, oversized DOM/provider responses, cleanup, usage accounting, and fallback behavior.
+6. Run focused renderer tests, type-check, lint, full build, and the relevant audit workflow tests before considering a PR.
 
 ## Explicitly not done
 
-- No rendering source files have been changed on this branch yet.
+- No rendering source files have been changed on this branch yet. The binding decision is resolved: reuse the existing Browser Run `BROWSER` binding; do not add a second one.
 - No migrations, package dependencies, worker bindings, secrets, deployment configuration, or production resources have been changed.
 - No build or test suite has been run.
 - No deployment, merge, or pull request has been created.
